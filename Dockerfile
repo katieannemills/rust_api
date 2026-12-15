@@ -4,7 +4,11 @@ RUN apt-get update -y && apt-get install -y nano curl wget libhdf5-serial-dev li
 
 COPY api /app
 WORKDIR /app
-RUN cargo build --release
+# --bin api: build ONLY the API server. The crate's other binary,
+# seed_test_db, drops and reseeds collections for integration tests —
+# the read-only Mongo user already defangs it, but there's no reason
+# to ship it in the production image at all.
+RUN cargo build --release --bin api
 CMD ["/app/target/release/api"]
 
 #RUN chown -R 1000660000 /app

@@ -809,6 +809,14 @@ async fn load_profile_source(
 
     // Earliest and latest timestamps, each via an index-backed
     // sort + limit(1). Typed as raw Documents: we only need one field.
+    //
+    // Scoped to {$type: "date"}: undated profiles (timestamp: null, a
+    // validated state in Argo) sort BEFORE every real date ascending,
+    // so without the filter the ascending probe is guaranteed to find
+    // the worst-typed doc in the collection and panic the boot — which
+    // is exactly what happened in production, 2026-12. Undated docs
+    // don't define slab boundaries; they live on the trailing undated
+    // page instead (see tile_generator / ARGO-DESIGN.md).
     let mut span = Vec::with_capacity(2);
     for direction in [1_i32, -1_i32] {
         let options = FindOptions::builder()
@@ -819,7 +827,7 @@ async fn load_profile_source(
             &client,
             db_name,
             collection,
-            mongodb::bson::doc! {},
+            mongodb::bson::doc! { "timestamp": { "$type": "date" } },
             Some(options),
         )
         .await?;
@@ -839,6 +847,21 @@ async fn load_profile_source(
             ),
             None => {} // empty collection — handled below
         }
+    }
+
+    // Index-served count of undated docs, purely for ops visibility —
+    // they're invisible to startup above and to every dated query, so
+    // this log line is where their existence stays discoverable.
+    let undated = client
+        .database(db_name)
+        .collection::<Document>(collection)
+        .count_documents(mongodb::bson::doc! { "timestamp": mongodb::bson::Bson::Null }, None)
+        .await?;
+    if undated > 0 {
+        println!(
+            "{}.{}: {} undated profile(s) (timestamp null/absent) — served              via the trailing undated page on date-unconstrained queries",
+            db_name, collection, undated
+        );
     }
 
     let slab_starts = if span.len() == 2 {

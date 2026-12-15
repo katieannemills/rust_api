@@ -661,7 +661,10 @@ pub trait IsProfile {
     fn _id(&self) -> String;
     fn longitude(&self) -> f64;
     fn latitude(&self) -> f64;
-    fn timestamp(&self) -> BsonDateTime;
+    /// None for undated profiles (timestamp: null) — see ARGO-DESIGN.md
+    /// for their decided semantics (returned by time-agnostic queries,
+    /// excluded by any time-constrained one).
+    fn timestamp(&self) -> Option<BsonDateTime>;
     fn metadata(&self) -> Vec<String>;
 }
 
@@ -700,8 +703,13 @@ pub struct ArgoSchema {
     // schemas), so fully `pub`.
     pub metadata: Vec<String>,
     pub(crate) geolocation: GeoJSONPoint,
-    #[serde(serialize_with = "serialize_bsondate")]
-    pub(crate) timestamp: BsonDateTime,
+    // Option because undated profiles (timestamp: null, a validated
+    // state in Argo — ~400 docs historically) are served by id/platform
+    // lookups and the trailing undated page. Serialized as a LITERAL
+    // null, never omitted (2.x parity); deserializes from BSON null or
+    // an absent field alike.
+    #[serde(default, serialize_with = "serialize_opt_bsondate")]
+    pub(crate) timestamp: Option<BsonDateTime>,
     pub(crate) cycle_number: i64,
     pub(crate) basin: f64,
     // Omitted from the response when empty (no `data=` qsp); see the
@@ -767,7 +775,7 @@ impl IsProfile for ArgoSchema {
         self.geolocation.coordinates[1]
     }
 
-    fn timestamp(&self) -> BsonDateTime {
+    fn timestamp(&self) -> Option<BsonDateTime> {
         self.timestamp
     }
 
@@ -819,7 +827,8 @@ pub struct ProfileStub {
     pub _id: String,
     pub longitude: f64,
     pub latitude: f64,
-    pub timestamp: String,
+    /// None (serialized null) for undated profiles.
+    pub timestamp: Option<String>,
     pub metadata: Vec<String>,
 }
 
@@ -833,7 +842,7 @@ impl ProfileStub {
             _id: p._id(),
             longitude: p.longitude(),
             latitude: p.latitude(),
-            timestamp: super::helpers::bsondate2string(&p.timestamp()),
+            timestamp: p.timestamp().map(|d| super::helpers::bsondate2string(&d)),
             metadata: p.metadata(),
         }
     }
@@ -915,7 +924,7 @@ mod tests {
         assert_eq!(p._id, "13857_068");
         assert!((p.geolocation.coordinates[0] - -26.257).abs() < 1e-9);
         assert!((p.geolocation.coordinates[1] - 3.427).abs() < 1e-9);
-        assert_eq!(p.timestamp.timestamp_millis(), 933879822002);
+        assert_eq!(p.timestamp.unwrap().timestamp_millis(), 933879822002);
         assert_eq!(p.cycle_number, 68);
         assert!((p.basin - 1.0).abs() < 1e-9);
         assert_eq!(p.geolocation_argoqc, Some(1));
@@ -968,10 +977,47 @@ mod tests {
     #[test]
     fn argo_doc_missing_structural_field_fails_loudly() {
         // Sanity check on the required/optional split: a doc with no
-        // timestamp is malformed, not tolerable.
+        // geolocation is malformed, not tolerable.
+        let mut d = example_argo_doc();
+        d.remove("geolocation");
+        assert!(from_document::<ArgoSchema>(d).is_err());
+    }
+
+    // ---- undated profiles (timestamp: null) -----------------------------------
+
+    #[test]
+    fn argo_doc_with_null_or_absent_timestamp_deserializes_as_none() {
+        // timestamp: null is a validated state in Argo (~400 docs);
+        // both the explicit null and a wholly absent field land as None
+        // rather than erroring the doc out of a cursor.
+        let mut d = example_argo_doc();
+        d.insert("timestamp", Bson::Null);
+        let p: ArgoSchema = from_document(d).expect("null timestamp tolerated");
+        assert_eq!(p.timestamp, None);
+
         let mut d = example_argo_doc();
         d.remove("timestamp");
-        assert!(from_document::<ArgoSchema>(d).is_err());
+        let p: ArgoSchema = from_document(d).expect("absent timestamp tolerated");
+        assert_eq!(p.timestamp, None);
+    }
+
+    #[test]
+    fn undated_profile_serializes_literal_null_everywhere() {
+        let mut d = example_argo_doc();
+        d.insert("timestamp", Bson::Null);
+        let p: ArgoSchema = from_document(d).unwrap();
+
+        // Full doc: the field is PRESENT as null, never omitted (2.x parity).
+        let v = serde_json::to_value(&p).unwrap();
+        assert!(v.as_object().unwrap().contains_key("timestamp"));
+        assert!(v["timestamp"].is_null());
+
+        // Minimal stub: null rides in the timestamp slot.
+        let stub = ProfileStub::from_profile(&p);
+        let v = serde_json::to_value(&stub).unwrap();
+        let arr = v.as_array().unwrap();
+        assert_eq!(arr.len(), 5);
+        assert!(arr[3].is_null(), "undated stub carries null in the level/time slot");
     }
 
     // ---- response serialization ---------------------------------------------
@@ -1025,7 +1071,7 @@ mod tests {
         assert_eq!(p._id(), "13857_068");
         assert!((p.longitude() - -26.257).abs() < 1e-9);
         assert!((p.latitude() - 3.427).abs() < 1e-9);
-        assert_eq!(IsProfile::timestamp(&p).timestamp_millis(), 933879822002);
+        assert_eq!(IsProfile::timestamp(&p).unwrap().timestamp_millis(), 933879822002);
         assert_eq!(IsProfile::metadata(&p), vec!["13857_m0".to_string()]);
     }
 

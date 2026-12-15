@@ -1189,7 +1189,7 @@ mod tests {
                 location_type: "Point".to_string(),
                 coordinates: [-26.257, 3.427],
             },
-            timestamp: TestBsonDateTime::from_millis(933879822002),
+            timestamp: Some(TestBsonDateTime::from_millis(933879822002)),
             cycle_number: 68,
             basin: 1.0,
             data,

@@ -184,7 +184,16 @@ fn build_tile_filter(
                         slab_clause.insert("$lt", slab_starts[i + 1]);
                     }
                     out.insert("timestamp", slab_clause);
+                } else if i == slab_starts.len() && !slab_starts.is_empty() {
+                    // The trailing UNDATED page: docs whose timestamp is
+                    // null (or absent — equality-with-null matches both).
+                    // The generator emits this index only for requests
+                    // with no date window; see the decided semantics in
+                    // ARGO-DESIGN.md. BSON type-bracketing already keeps
+                    // these docs out of every dated slab above.
+                    out.insert("timestamp", mongodb::bson::Bson::Null);
                 }
+                // i > len: silently drop, same defensive rule as Levels.
             }
         }
     }
@@ -592,6 +601,25 @@ mod tests {
         assert!(
             ts.get("$lt").is_none(),
             "final slab should have no $lt — bracket extends to +∞"
+        );
+    }
+
+    #[test]
+    fn undated_page_index_becomes_timestamp_null_bracket() {
+        let s = slabs();
+        let f = compose_profile_filter_with_tile_slabs(
+            json!({}),
+            &TileSpec {
+                tile_bbox: None,
+                page_index: Some(s.len()), // == slab count: the undated page
+            },
+            &SLAB_TEST_CONFIG,
+            &s,
+        );
+        assert_eq!(
+            f.get("timestamp"),
+            Some(&BsonValue::Null),
+            "undated page matches timestamp: null (and absent, via null equality)"
         );
     }
 

@@ -94,7 +94,27 @@ impl PagePlan {
                 // Indices remain indices into the *full* slab list — the
                 // filter composer receives the same list, so page_index
                 // resolution stays consistent.
-                range: clip_slab_range(params, slab_starts),
+                //
+                // Undated docs (timestamp: null — a validated state in
+                // Argo, ~400 docs historically) match no slab bracket,
+                // so they get a TRAILING page of their own, at index ==
+                // slab_starts.len(), which the composer resolves to a
+                // `timestamp: null` bracket. The page exists ONLY when
+                // the request carries no date window: null means
+                // *unknown*, and a time-constrained query can never
+                // know an undated doc matches (ARGO-DESIGN.md, decided
+                // semantics). Ordering: chronological slabs first,
+                // undated trailing.
+                range: {
+                    let clipped = clip_slab_range(params, slab_starts);
+                    let dateless = params.get("startDate").is_none()
+                        && params.get("endDate").is_none();
+                    if dateless && !slab_starts.is_empty() {
+                        clipped.start..slab_starts.len() + 1
+                    } else {
+                        clipped
+                    }
+                },
                 axis_is_empty: slab_starts.is_empty(),
             },
         }
@@ -1373,21 +1393,47 @@ mod tests {
     }
 
     #[test]
-    fn timeslabs_box_query_is_spatial_outer_slab_inner() {
+    fn timeslabs_box_query_is_spatial_outer_slab_inner_undated_trailing() {
         let tiles = generate_tiles_with_slabs(
             &json!({"box": "[[0,0],[20,10]]"}),
             &SLAB_TEST_CONFIG,
             &three_slabs(),
         );
         // Same spatial layout as the Levels version of this query
-        // (4 spatial tiles), crossed with 3 slabs instead of levels.
-        assert_eq!(tiles.len(), 4 * 3);
+        // (4 spatial tiles), crossed with 3 chronological slabs PLUS the
+        // trailing undated page (no date window on this request).
+        assert_eq!(tiles.len(), 4 * 4);
         assert_eq!(tiles[0].page_index, Some(0));
         assert_eq!(tiles[1].page_index, Some(1));
         assert_eq!(tiles[2].page_index, Some(2));
-        assert_eq!(tiles[3].page_index, Some(0));
-        assert_eq!(tiles[0].tile_bbox, tiles[2].tile_bbox);
-        assert_ne!(tiles[0].tile_bbox, tiles[3].tile_bbox);
+        assert_eq!(
+            tiles[3].page_index,
+            Some(3),
+            "index == slab count is the undated page, trailing per tile"
+        );
+        assert_eq!(tiles[4].page_index, Some(0), "next spatial tile restarts");
+        assert_eq!(tiles[0].tile_bbox, tiles[3].tile_bbox);
+        assert_ne!(tiles[0].tile_bbox, tiles[4].tile_bbox);
+    }
+
+    #[test]
+    fn timeslabs_date_window_suppresses_undated_page() {
+        // ANY date param means the request interrogates time, and an
+        // undated doc can never be known to match — no undated page.
+        for params in [
+            json!({"box": "[[0,0],[10,10]]", "startDate": "1999-01-01T00:00:00Z"}),
+            json!({"box": "[[0,0],[10,10]]", "endDate": "2030-01-01T00:00:00Z"}),
+            json!({"box": "[[0,0],[10,10]]",
+                   "startDate": "1990-01-01T00:00:00Z",
+                   "endDate": "2030-01-01T00:00:00Z"}),
+        ] {
+            let tiles = generate_tiles_with_slabs(&params, &SLAB_TEST_CONFIG, &three_slabs());
+            assert!(
+                tiles.iter().all(|t| t.page_index != Some(three_slabs().len())),
+                "no undated page for {:?}",
+                params
+            );
+        }
     }
 
     #[test]
@@ -1397,7 +1443,8 @@ mod tests {
             &SLAB_TEST_CONFIG,
             &three_slabs(),
         );
-        assert_eq!(tiles.len(), 3);
+        // 3 chronological slabs + the trailing undated page (dateless).
+        assert_eq!(tiles.len(), 4);
         for (i, t) in tiles.iter().enumerate() {
             assert_eq!(t.tile_bbox, None, "no spatial tile for center+radius");
             assert_eq!(t.page_index, Some(i), "slab pages in order");

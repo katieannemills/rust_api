@@ -767,6 +767,7 @@ async fn rejects_non_numeric_radius() {
 //   13857_069    (-26.1,   3.5)    1999-08-15  — same tile, same slab
 //   2901500_001  (-26.8,   3.1)    2015-03-10  — same tile, slab 15
 //   4902911_142  (152.3,  -40.2)   2015-06-01  — pacific tile (BGC: +doxy)
+//   13857_999    (-26.45,  3.35)   null        — same tile, the UNDATED page
 //
 // The atlantic box below covers the first three; the pacific box covers
 // the BGC float. Requires MONGODB_URI_ARGO on the API process.
@@ -834,6 +835,8 @@ async fn argo_box_with_date_window_clips_to_one_slab_page() {
     )
     .await;
     let docs = body["docs"].as_array().unwrap();
+    // 13857_999 (undated) is absent: a time-constrained query can never
+    // know an undated doc matches, and the undated page isn't generated.
     assert_eq!(sorted_ids(docs), vec!["13857_068", "13857_069"]);
     assert!(
         body["next_url"].is_null(),
@@ -843,34 +846,43 @@ async fn argo_box_with_date_window_clips_to_one_slab_page() {
 }
 
 #[tokio::test]
-async fn argo_slab_pagination_walks_chronologically_within_a_tile() {
-    // No date window: the atlantic tile spans slabs 0..15. Page one is
-    // slab 0 (the two 1999 profiles); following next_url probes forward
-    // through the empty middle slabs and serves slab 15 (the 2015
-    // profile); after that, no further pages.
+async fn argo_slab_pagination_walks_chronologically_then_undated() {
+    // No date window: the atlantic tile spans slabs 0..15 plus the
+    // trailing undated page. Page one is slab 0 (the two 1999
+    // profiles); next_url probes forward through the empty middle slabs
+    // to slab 15 (the 2015 profile); and the final page is the undated
+    // profile — chronology first, unknowns last.
+    async fn follow(next: &str) -> Value {
+        let url = format!("{}{}", common::api_url(), next);
+        client()
+            .get(&url)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("GET {} failed:\n  {}", url, render_error(&e)))
+            .json()
+            .await
+            .expect("page should be JSON")
+    }
+
     let page1 = get_envelope("/argo", &[("box", ATLANTIC_BOX)]).await;
     assert_eq!(
         sorted_ids(page1["docs"].as_array().unwrap()),
         vec!["13857_068", "13857_069"],
         "first page is the earliest slab"
     );
-    let next = page1["next_url"].as_str().expect("more slabs should remain");
 
-    let url = format!("{}{}", common::api_url(), next);
-    let page2: Value = client()
-        .get(&url)
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("GET {} failed:\n  {}", url, render_error(&e)))
-        .json()
-        .await
-        .expect("page 2 should be JSON");
+    let page2 = follow(page1["next_url"].as_str().expect("slab 15 remains")).await;
     assert_eq!(
         sorted_ids(page2["docs"].as_array().unwrap()),
         vec!["2901500_001"],
         "second page is the 2015 slab of the same tile"
     );
-    assert!(page2["next_url"].is_null(), "no non-empty tiles remain");
+
+    let page3 = follow(page2["next_url"].as_str().expect("undated page remains")).await;
+    let docs = page3["docs"].as_array().unwrap();
+    assert_eq!(sorted_ids(docs), vec!["13857_999"], "undated page trails");
+    assert!(docs[0]["timestamp"].is_null(), "undated doc serializes timestamp: null");
+    assert!(page3["next_url"].is_null(), "no non-empty tiles remain");
 }
 
 #[tokio::test]
@@ -910,9 +922,14 @@ async fn argo_compression_minimal_returns_profile_stubs() {
 
 #[tokio::test]
 async fn argo_batchmeta_returns_platform_docs_across_pages() {
-    // Two pages (slab 0, slab 15) referencing two distinct platforms.
+    // Three pages (slab 0, slab 15, undated) referencing two distinct
+    // platforms — 13857_m0 arrives twice (slab-0 page and the undated
+    // page both reference it); per the pagination contract clients
+    // union across pages, so the test dedupes.
     let docs = get_paged("/argo", &[("box", ATLANTIC_BOX), ("batchmeta", "true")]).await;
-    assert_eq!(sorted_ids(&docs), vec!["13857_m0", "2901500_m0"]);
+    let mut ids = sorted_ids(&docs);
+    ids.dedup();
+    assert_eq!(ids, vec!["13857_m0", "2901500_m0"]);
     assert_eq!(docs.iter().find(|d| d["_id"] == "13857_m0").unwrap()["platform"], "13857");
 }
 
@@ -925,9 +942,11 @@ async fn argo_center_radius_pages_through_slabs_and_enforces_cap() {
         &[("center", "-26.3,3.4"), ("radius", "100")],
     )
     .await;
+    // Dateless disk query: the undated profile is in radius and rides
+    // the trailing undated page.
     assert_eq!(
         sorted_ids(&docs),
-        vec!["13857_068", "13857_069", "2901500_001"]
+        vec!["13857_068", "13857_069", "13857_999", "2901500_001"]
     );
 
     // The profile cap is 500 km; beyond it is a 400.
@@ -1012,10 +1031,14 @@ async fn argo_platform_returns_all_float_profiles_in_one_page() {
     // platform bypasses tiling: both of float 13857's profiles arrive on
     // a single page regardless of slab geometry.
     let body = get_envelope("/argo", &[("platform", "13857")]).await;
+    let docs = body["docs"].as_array().unwrap();
     assert_eq!(
-        sorted_ids(body["docs"].as_array().unwrap()),
-        vec!["13857_068", "13857_069"]
+        sorted_ids(docs),
+        vec!["13857_068", "13857_069", "13857_999"],
+        "platform mode serves the float's undated cycle too"
     );
+    let undated = docs.iter().find(|d| d["_id"] == "13857_999").unwrap();
+    assert!(undated["timestamp"].is_null());
     assert!(body["next_url"].is_null(), "platform mode is single-page");
 
     // And the grids reject the param outright (per-dataset whitelist).
@@ -1048,7 +1071,8 @@ async fn argo_mostrecent_returns_newest_n_sorted_descending() {
     assert_eq!(
         ids,
         vec!["4902911_142", "2901500_001"],
-        "newest first: 2015-06 then 2015-03"
+        "newest first: 2015-06 then 2015-03; the undated 13857_999 is \
+         unrankable and excluded by the $type guard"
     );
     assert!(body["next_url"].is_null(), "mostrecent mode is single-page");
 
@@ -1065,4 +1089,28 @@ async fn argo_mostrecent_returns_newest_n_sorted_descending() {
     // Over the cap is a 400.
     let resp = get("/argo", &[("mostrecent", "1001")]).await;
     assert_eq!(resp.status(), 400);
+}
+
+#[tokio::test]
+async fn argo_undated_profile_served_by_id_with_null_timestamp() {
+    // Pre-plan this was a 500 (required BsonDateTime failed
+    // deserialization); now the doc serves with a literal null.
+    let body = get_envelope("/argo", &[("id", "13857_999"), ("data", "temperature")]).await;
+    let docs = body["docs"].as_array().unwrap();
+    assert_eq!(docs.len(), 1);
+    assert!(docs[0]["timestamp"].is_null());
+    assert_eq!(
+        docs[0]["data_info"][0],
+        serde_json::json!(["pressure", "pressure_argoqc", "temperature", "temperature_argoqc"])
+    );
+
+    // Minimal stub: null in the timestamp slot.
+    let body = get_envelope(
+        "/argo",
+        &[("id", "13857_999"), ("compression", "minimal")],
+    )
+    .await;
+    let stub = body["docs"][0].as_array().expect("stub is a 5-array");
+    assert_eq!(stub[0], "13857_999");
+    assert!(stub[3].is_null());
 }
