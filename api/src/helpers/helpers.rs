@@ -81,12 +81,6 @@ pub fn create_response<T: Serialize>(results: Vec<T>) -> HttpResponse {
     }
 }
 
-/// Hard cap on the `mostrecent` qsp: the mode bypasses tile pagination
-/// (a global "N most recent matching" can't be tiled), so N is the only
-/// thing bounding the response. 1000 slim docs is comfortably under one
-/// grid tile's worst case; revisit with usage.
-pub const MOSTRECENT_CAP: i64 = 1000;
-
 /// Levenshtein edit distance — used to suggest a "did you mean" target
 /// when a qsp doesn't match the whitelist. Iterative table with O(m*n)
 /// space; m and n are at most ~15 chars in practice (the longest
@@ -144,7 +138,7 @@ pub fn validate_query_params(
     // (e.g. `start_Date` instead of `startDate`) fails loudly with a
     // useful suggestion rather than getting silently ignored downstream.
     // The whitelist is per-dataset (`config.allowed_qsp`): /argo accepts
-    // profile-family params (`platform`, `source`, `mostrecent`) the
+    // profile-family params (`platform`, `source`) the
     // grids reject, and the suggestion machinery follows the same list.
     let allowed = config.allowed_qsp;
     if let Some(obj) = params.as_object() {
@@ -212,24 +206,6 @@ pub fn validate_query_params(
         if pos.iter().any(|p| neg.contains(p)) {
             return Err(HttpResponse::BadRequest().json(json!({
                 "error": "'source' requires and negates the same tag — unsatisfiable"
-            })));
-        }
-    }
-
-    // `mostrecent` bypasses tile pagination (sort by timestamp desc +
-    // limit N), so N is the only response-size bound: it must be a
-    // positive integer at or under the cap.
-    if let Some(mostrecent) = params.get("mostrecent") {
-        let ok = mostrecent
-            .as_str()
-            .and_then(|m| m.parse::<i64>().ok())
-            .map_or(false, |n| n >= 1 && n <= MOSTRECENT_CAP);
-        if !ok {
-            return Err(HttpResponse::BadRequest().json(json!({
-                "error": format!(
-                    "'mostrecent' should be a positive integer no greater than {}",
-                    MOSTRECENT_CAP
-                )
             })));
         }
     }
@@ -916,11 +892,10 @@ mod tests {
     #[test]
     fn whitelist_is_per_dataset() {
         // Profile-family params 400 on a grid config but pass on argo's.
-        for key in ["platform", "source", "mostrecent"] {
+        for key in ["platform", "source"] {
             let value = match key {
                 "platform" => "13857",
-                "source" => "argo_core",
-                _ => "10",
+                _ => "argo_core",
             };
             let params = json!({ key: value });
             assert!(
@@ -965,26 +940,6 @@ mod tests {
             assert!(
                 validate_query_params(&params, &ARGO_QSP_TEST_CONFIG).is_err(),
                 "source '{}' should be rejected",
-                bad
-            );
-        }
-    }
-
-    #[test]
-    fn validate_mostrecent_bounds() {
-        for ok in ["1", "50", "1000"] {
-            let params = json!({"mostrecent": ok});
-            assert!(
-                validate_query_params(&params, &ARGO_QSP_TEST_CONFIG).is_ok(),
-                "mostrecent '{}' should be accepted",
-                ok
-            );
-        }
-        for bad in ["0", "-5", "1001", "many", "1.5"] {
-            let params = json!({"mostrecent": bad});
-            assert!(
-                validate_query_params(&params, &ARGO_QSP_TEST_CONFIG).is_err(),
-                "mostrecent '{}' should be rejected",
                 bad
             );
         }

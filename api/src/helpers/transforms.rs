@@ -231,13 +231,10 @@ pub fn slice_data<T: schema::IsTimeseries>(
 
 /// Project a single timeseries document down to its summary stub.
 pub fn timeseries_stub<T: schema::IsTimeseries>(result: &T) -> schema::TimeseriesStub {
-    schema::TimeseriesStub {
-        _id: result._id(),
-        longitude: result.longitude(),
-        latitude: result.latitude(),
-        level: result.level(),
-        metadata: result.metadata(),
-    }
+    // Shape lives on the trait (2.x timeseries stub: [_id, lon, lat,
+    // metadata]) so a dataset can override it; this wrapper survives
+    // for call-site continuity.
+    result.stub()
 }
 
 // ---- profile family ---------------------------------------------------------
@@ -280,6 +277,14 @@ pub fn transform_profile<T: schema::IsProfile>(
     params: &serde_json::Value,
     mut doc: T,
 ) -> Option<T> {
+    // 2.x behaviour (stationarity catch #4, 2026-12): a profile with no
+    // measurements at all — an empty data matrix, or every cell
+    // null/non-finite — is never returned, under ANY query shape,
+    // slim listings included. One finite value in any column keeps it.
+    if !doc.data().iter().flatten().flatten().any(|v| v.is_finite()) {
+        return None;
+    }
+
     let mut data: Vec<String> = params.get("data")
         .and_then(|v| v.as_str())
         .map(|s| s.split(',').map(|s| s.to_string()).collect())
@@ -312,8 +317,10 @@ pub fn transform_profile<T: schema::IsProfile>(
 
     // ---- per-level (row) filtering --------------------------------------
     //
-    // `verticalRange` and integer QC tokens both select *levels* within
-    // the doc, so they run as one row pass, before any column decisions:
+    // `verticalRange`, integer QC tokens, and the all-null prune (a
+    // level where every `data=`-named variable is null is not returned
+    // — 2.x behaviour) all select *levels* within the doc, so they run
+    // as one row pass, before any column decisions:
     //
     //   - early because they are SELECTION: a profile with no levels in
     //     the requested window (or none passing QC) must not appear in
@@ -340,7 +347,27 @@ pub fn transform_profile<T: schema::IsProfile>(
         .iter()
         .filter_map(|t| t.parse::<i64>().ok())
         .collect();
-    if vertical_range.is_some() || !qc_set.is_empty() {
+    // The variables whose VALUES select levels (2.x behaviour): with
+    // `data=` naming variables, a level survives only if EVERY named
+    // variable is finite there — the AND rule, same as multi-QC:
+    // `data=temperature,salinity` returns only levels carrying both
+    // (and a doc lacking a named column entirely has no such levels, so
+    // it drops). Implicit ride-along pressure never joins the AND (it
+    // isn't "listed in data"). `data=all` instead prunes only levels
+    // with no measurement in any column — "everything available" can't
+    // demand every column at once.
+    let prune_all = data.iter().any(|t| t == "all");
+    let value_vars: Vec<String> = if prune_all {
+        Vec::new()
+    } else {
+        data.iter()
+            .filter(|t| {
+                *t != "except-data-values" && t.parse::<i64>().is_err()
+            })
+            .cloned()
+            .collect()
+    };
+    if vertical_range.is_some() || !qc_set.is_empty() || !value_vars.is_empty() || prune_all {
         // The variables whose QC must pass: the user's named tokens, or —
         // for `data=all,<int>` — every variable in the doc that has a QC
         // companion (the literal reading of "all": the QC bar applies
@@ -370,7 +397,14 @@ pub fn transform_profile<T: schema::IsProfile>(
                 .cloned()
                 .collect()
         };
-        if !filter_profile_levels(vertical_range, &qc_set, &qc_vars, &mut doc) {
+        if !filter_profile_levels(
+            vertical_range,
+            &qc_set,
+            &qc_vars,
+            &value_vars,
+            prune_all,
+            &mut doc,
+        ) {
             return None;
         }
     }
@@ -385,8 +419,12 @@ pub fn transform_profile<T: schema::IsProfile>(
     }
 
     if data.is_empty() {
+        // Slim listing (2.x behaviour, corrected 2026-12: profiles KEEP
+        // their data_info even without a `data=` qsp — unlike the grids,
+        // where variable info lives on the meta doc, a profile's
+        // data_info advertises what that specific profile carries).
+        // Values are cleared; the doc's own data_info rides unfiltered.
         doc.set_data(Vec::new());
-        doc.set_data_info(None);
         return Some(doc);
     }
 
@@ -406,7 +444,6 @@ pub fn transform_profile<T: schema::IsProfile>(
     // listing rather than panic or serve unfiltered data.
     if named.is_empty() || (named.len() == 1 && named[0] == "except-data-values") {
         doc.set_data(Vec::new());
-        doc.set_data_info(None);
         return Some(doc);
     }
 
@@ -426,8 +463,8 @@ pub fn transform_profile<T: schema::IsProfile>(
 /// The profile family's vertical coordinate variable. It **always rides
 /// along** with any `data=` selection (2.x behaviour): a variable's
 /// values are meaningless without the pressures they were measured at,
-/// so `data=temperature` returns pressure, its QC companion, then the
-/// requested columns. A future non-Argo profile dataset with a different
+/// so `data=temperature` returns pressure alongside the requested
+/// columns. A future non-Argo profile dataset with a different
 /// coordinate name would promote this to per-dataset config.
 pub const VERTICAL_COORDINATE: &str = "pressure";
 
@@ -435,15 +472,17 @@ pub const VERTICAL_COORDINATE: &str = "pressure";
 /// document. The profile sibling of `slice_data`, with three deltas:
 ///
 ///   - the matrix and `data_info` cells are nullable (profile types);
-///   - **QC companions ride along**: requesting a variable also keeps
-///     its `<var>_argoqc` column when the doc has one (2.x behaviour —
-///     QC flags are how users judge the values, so they come along
-///     without being asked for by name). The companion lands directly
-///     after its variable; asking for a companion explicitly doesn't
-///     duplicate it.
+///   - **QC columns appear only when requested by name** (2.x
+///     behaviour): `data=temperature` returns no `temperature_argoqc`
+///     column — QC companions are still *read* by the row pass
+///     (`filter_profile_levels`, which runs on the raw doc before this
+///     function), but they're only projected when the token list names
+///     them (`data=temperature,temperature_argoqc`).
 ///   - **pressure rides along unconditionally** (see
-///     `VERTICAL_COORDINATE`): the coordinate columns are pinned first,
-///     then the requested columns in token order.
+///     `VERTICAL_COORDINATE`), its QC companion does not.
+///   - **column order is the document's stored order** (2.x behaviour):
+///     the output is the doc's own `data_info` filtered down to
+///     pressure + the requested variables, not reordered.
 ///
 /// Survival is decided by the *requested* variables alone: a request
 /// naming only variables this doc doesn't carry drops the doc, even
@@ -474,25 +513,19 @@ pub fn slice_profile_data<T: schema::IsProfile>(
         }
     };
 
-    // Resolve a variable plus its `_argoqc` companion (companion lands
-    // directly behind its variable).
-    let push_with_companion = |indexes: &mut Vec<usize>, name: &str| {
-        if let Some(i) = info.0.iter().position(|x| x == name) {
-            push_unique(indexes, i);
-            let companion = format!("{}_argoqc", name);
-            if let Some(j) = info.0.iter().position(|x| *x == companion) {
-                push_unique(indexes, j);
-            }
-        }
-    };
+    // Resolve a token against the doc's data_info. No companion
+    // auto-include: QC columns project only when named (2.x behaviour).
+    let resolve = |name: &str| info.0.iter().position(|x| x == name);
 
-    // The *requested* tokens, in token order — these decide survival.
+    // The *requested* tokens — these decide survival.
     let mut requested: Vec<usize> = Vec::new();
     for token in named {
         if token == "except-data-values" {
             continue;
         }
-        push_with_companion(&mut requested, token);
+        if let Some(i) = resolve(token) {
+            push_unique(&mut requested, i);
+        }
     }
 
     // No requested token resolved -> caller drops the row (pressure
@@ -502,14 +535,18 @@ pub fn slice_profile_data<T: schema::IsProfile>(
         return None;
     }
 
-    // Final column order: the vertical coordinate (+ companion) pinned
-    // first, then the requested columns. Dedup means an explicit
-    // `data=pressure,...` doesn't double it.
+    // Final columns: the vertical coordinate plus the requested
+    // variables, in the DOCUMENT'S stored order (2.x behaviour) —
+    // ascending data_info index, not token order. Dedup via push_unique
+    // means an explicit `data=pressure,...` doesn't double it.
     let mut indexes: Vec<usize> = Vec::new();
-    push_with_companion(&mut indexes, VERTICAL_COORDINATE);
+    if let Some(i) = resolve(VERTICAL_COORDINATE) {
+        push_unique(&mut indexes, i);
+    }
     for i in requested {
         push_unique(&mut indexes, i);
     }
+    indexes.sort_unstable();
 
     let filtered_data: Vec<Vec<Option<f64>>> = indexes
         .iter()
@@ -563,13 +600,22 @@ pub fn filter_profile_levels<T: schema::IsProfile>(
     vertical_range: Option<(f64, f64)>,
     qc_set: &[i64],
     qc_vars: &[String],
+    value_vars: &[String],
+    prune_all: bool,
     doc: &mut T,
 ) -> bool {
     let info = match doc.data_info() {
         Some(di) if !di.0.is_empty() => di,
-        // No data_info: no way to find pressure or QC columns. If any
-        // row filter was requested, the doc is unevaluable.
-        _ => return vertical_range.is_none() && (qc_set.is_empty() || qc_vars.is_empty()),
+        // No data_info: no way to find pressure, QC, or value columns.
+        // If any row filter was requested, the doc is unevaluable.
+        _ => {
+            // (`prune_all` is exempt: a doc with no data_info can't name
+            // columns, and its fully-null case is already gone via the
+            // no-measurement gate.)
+            return vertical_range.is_none()
+                && (qc_set.is_empty() || qc_vars.is_empty())
+                && value_vars.is_empty()
+        }
     };
     let col_of = |name: &str| info.0.iter().position(|n| n == name);
 
@@ -591,6 +637,17 @@ pub fn filter_profile_levels<T: schema::IsProfile>(
         }
     }
 
+    // The columns whose values must ALL be finite for a level to live
+    // (2.x AND rule). A named variable the doc doesn't carry has no
+    // finite levels at all, so the doc drops here.
+    let mut value_cols: Vec<usize> = Vec::new();
+    for var in value_vars {
+        match col_of(var) {
+            Some(i) => value_cols.push(i),
+            None => return false, // named variable absent: no level has it.
+        }
+    }
+
     let n_rows = doc.data().iter().map(|c| c.len()).max().unwrap_or(0);
     let cell = |doc: &mut T, col: usize, row: usize| -> Option<f64> {
         doc.data().get(col).and_then(|c| c.get(row)).copied().flatten()
@@ -609,6 +666,18 @@ pub fn filter_profile_levels<T: schema::IsProfile>(
                     Some(v) if qc_set.iter().any(|&k| v == k as f64) => {}
                     _ => return false, // failing or null QC.
                 }
+            }
+            for &c in &value_cols {
+                match cell(doc, c, row) {
+                    Some(v) if v.is_finite() => {}
+                    _ => return false, // a named variable is missing here.
+                }
+            }
+            if prune_all
+                && !(0..doc.data().len())
+                    .any(|c| cell(doc, c, row).is_some_and(|v| v.is_finite()))
+            {
+                return false; // data=all: nothing measured at this level.
             }
             true
         })
@@ -1153,7 +1222,10 @@ mod tests {
         assert_eq!(stub._id, "doc1");
         assert!((stub.longitude - 10.0).abs() < 1e-9);
         assert!((stub.latitude - 20.0).abs() < 1e-9);
-        assert!((stub.level - 5.0).abs() < 1e-9);
+        // 2.x timeseries stub carries no level and no timestamp:
+        // [_id, lon, lat, metadata].
+        let v = serde_json::to_value(&stub).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 4);
     }
 
     // ---- transform_profile ----------------------------------------------------
@@ -1223,7 +1295,10 @@ mod tests {
     fn profile_no_data_qsp_slims_doc() {
         let mut out = transform_profile(&json!({}), argo4()).expect("doc survives");
         assert!(out.data().is_empty(), "slim listing clears data");
-        assert!(out.data_info().is_none(), "slim listing scrubs data_info");
+        assert!(
+            out.data_info().is_some(),
+            "slim listing keeps the doc's data_info (2.x behaviour)"
+        );
     }
 
     #[test]
@@ -1231,7 +1306,7 @@ mod tests {
         let mut out = transform_profile(&json!({"data": "except-data-values"}), argo4())
             .expect("doc survives normalization");
         assert!(out.data().is_empty());
-        assert!(out.data_info().is_none());
+        assert!(out.data_info().is_some(), "data_info rides on slim listings");
     }
 
     #[test]
@@ -1244,7 +1319,7 @@ mod tests {
         )
         .expect("dates never drop a profile in the transform");
         assert!(out.data().is_empty());
-        assert!(out.data_info().is_none());
+        assert!(out.data_info().is_some(), "data_info rides on slim listings");
     }
 
     #[test]
@@ -1256,28 +1331,19 @@ mod tests {
     }
 
     #[test]
-    fn profile_named_var_brings_pressure_and_qc_companions() {
+    fn profile_named_var_brings_pressure_but_no_qc() {
+        // 2.x behaviour: QC companions are never projected unless named.
         let mut out =
             transform_profile(&json!({"data": "temperature"}), argo4()).expect("doc survives");
         let info = out.data_info().expect("filtered data_info rides along");
         assert_eq!(
             info.0,
-            vec![
-                "pressure".to_string(),
-                "pressure_argoqc".to_string(),
-                "temperature".to_string(),
-                "temperature_argoqc".to_string(),
-            ],
-            "pressure (+ its QC) pinned first, then the variable with its companion"
+            vec!["pressure".to_string(), "temperature".to_string()],
+            "pressure rides along; neither _argoqc column does"
         );
-        assert_eq!(out.data().len(), 4);
-        // Column values follow the same order: pressure first, then the
-        // requested variable.
+        assert_eq!(out.data().len(), 2);
         assert_eq!(out.data()[0][0], Some(11.9));
-        assert_eq!(out.data()[2][0], Some(28.021));
-        assert_eq!(out.data()[3][0], Some(2.0));
-        // Companion data_info rows keep their real-world nulls.
-        assert_eq!(info.2[3], vec![None, None]);
+        assert_eq!(out.data()[1][0], Some(28.021));
     }
 
     #[test]
@@ -1286,11 +1352,8 @@ mod tests {
         let mut out =
             transform_profile(&json!({"data": "pressure"}), argo4()).expect("doc survives");
         let info = out.data_info().unwrap();
-        assert_eq!(
-            info.0,
-            vec!["pressure".to_string(), "pressure_argoqc".to_string()]
-        );
-        assert_eq!(out.data().len(), 2);
+        assert_eq!(info.0, vec!["pressure".to_string()]);
+        assert_eq!(out.data().len(), 1);
     }
 
     #[test]
@@ -1305,21 +1368,23 @@ mod tests {
             info.0,
             vec![
                 "pressure".to_string(),
-                "pressure_argoqc".to_string(),
                 "temperature".to_string(),
                 "temperature_argoqc".to_string(),
             ],
-            "explicitly requesting the companion must not duplicate it"
+            "the named companion appears once, in stored order; \
+             pressure_argoqc stays out (not named)"
         );
-        assert_eq!(out.data().len(), 4);
+        assert_eq!(out.data().len(), 3);
     }
 
     #[test]
-    fn profile_pressure_pinned_first_then_token_order() {
-        // Even when the request names pressure last, the coordinate
-        // columns are pinned to the front; the rest follow token order.
+    fn profile_columns_follow_stored_order_not_token_order() {
+        // 2.x behaviour: the output is the doc's own data_info filtered
+        // down, never reordered — token order is irrelevant. Tokens here
+        // are deliberately reversed relative to the stored layout
+        // [pressure, pressure_argoqc, temperature, temperature_argoqc].
         let mut out = transform_profile(
-            &json!({"data": "temperature,pressure"}),
+            &json!({"data": "temperature_argoqc,pressure_argoqc"}),
             argo4(),
         )
         .expect("doc survives");
@@ -1329,10 +1394,20 @@ mod tests {
             vec![
                 "pressure".to_string(),
                 "pressure_argoqc".to_string(),
-                "temperature".to_string(),
                 "temperature_argoqc".to_string(),
             ],
-            "pressure first, then requested columns in token order"
+            "implicit pressure + requested columns, in stored order"
+        );
+
+        // And naming pressure last doesn't move it: stored order wins.
+        let mut out = transform_profile(
+            &json!({"data": "temperature,pressure"}),
+            argo4(),
+        )
+        .expect("doc survives");
+        assert_eq!(
+            out.data_info().unwrap().0,
+            vec!["pressure".to_string(), "temperature".to_string()]
         );
     }
 
@@ -1350,10 +1425,12 @@ mod tests {
     #[test]
     fn profile_qc_filter_keeps_passing_levels() {
         // argo4's temperature QC is 2 at every level: data=temperature,2
-        // keeps all three rows; data=temperature,1,3 keeps none → drop.
+        // passes QC everywhere, but the all-null prune composes with it
+        // and drops row 1 (null temperature). data=temperature,1,3
+        // keeps nothing → drop.
         let mut out = transform_profile(&json!({"data": "temperature,2"}), argo4())
-            .expect("all levels pass QC 2");
-        assert_eq!(out.data()[0].len(), 3, "all rows survive");
+            .expect("levels with finite temperature pass QC 2");
+        assert_eq!(out.data()[0].len(), 2, "QC passes 3 rows, the null prune takes row 1");
         assert!(
             transform_profile(&json!({"data": "temperature,1,3"}), argo4()).is_none(),
             "no level has QC 1 or 3 — doc drops"
@@ -1376,9 +1453,11 @@ mod tests {
         );
         let mut out = transform_profile(&json!({"data": "temperature,1"}), doc)
             .expect("two levels pass");
+        // The QC columns steer the row pass but are not projected
+        // (unrequested): output is [pressure, temperature] only.
+        assert_eq!(out.data_info().unwrap().0, vec!["pressure", "temperature"]);
         assert_eq!(out.data()[0], vec![Some(10.0), Some(30.0)], "pressure in lockstep");
-        assert_eq!(out.data()[2], vec![Some(5.0), Some(7.0)], "temperature subset");
-        assert_eq!(out.data()[3], vec![Some(1.0), Some(1.0)], "surviving QC values");
+        assert_eq!(out.data()[1], vec![Some(5.0), Some(7.0)], "temperature subset");
     }
 
     #[test]
@@ -1468,7 +1547,7 @@ mod tests {
         let mut out = transform_profile(&json!({"verticalRange": "0,15"}), argo4())
             .expect("one level in window -> doc selected");
         assert!(out.data().is_empty(), "still a slim listing");
-        assert!(out.data_info().is_none());
+        assert!(out.data_info().is_some(), "data_info rides on slim listings");
         assert!(
             transform_profile(&json!({"verticalRange": "1000,2000"}), argo4()).is_none(),
             "no levels in window -> doc excluded from the listing"
@@ -1554,7 +1633,7 @@ mod tests {
         // than panic or serve unfiltered data.
         let mut out = transform_profile(&json!({"data": "1"}), argo4()).expect("doc survives");
         assert!(out.data().is_empty());
-        assert!(out.data_info().is_none());
+        assert!(out.data_info().is_some(), "data_info rides on slim listings");
     }
 
     #[test]
@@ -1568,20 +1647,121 @@ mod tests {
         let info = out.data_info().expect("filtered data_info is the point");
         assert_eq!(
             info.0,
-            vec![
-                "pressure".to_string(),
-                "pressure_argoqc".to_string(),
-                "temperature".to_string(),
-                "temperature_argoqc".to_string(),
-            ]
+            vec!["pressure".to_string(), "temperature".to_string()]
         );
     }
 
     #[test]
     fn profile_nulls_survive_column_filtering() {
+        // Under the AND rule a null cell can never ride a NAMED-variable
+        // response (its row dies), so nulls surface only via data=all:
+        // argo4's temperature is null at row 1, but the row has other
+        // finite values, so data=all keeps it — null intact.
+        let mut out = transform_profile(&json!({"data": "all"}), argo4())
+            .expect("doc survives");
+        assert_eq!(out.data()[0].len(), 3, "every row has some measurement");
+        assert_eq!(out.data()[2][1], None, "null cell passes through untouched");
+    }
+
+    #[test]
+    fn profile_multi_variable_values_are_an_and() {
+        // 2.x AND rule: data=pressure,temperature keeps only levels
+        // carrying BOTH — argo4's null-temperature row dies even though
+        // its pressure is finite and pressure was named.
+        let mut out = transform_profile(&json!({"data": "pressure,temperature"}), argo4())
+            .expect("doc survives");
+        assert_eq!(out.data()[0], vec![Some(11.9), Some(22.1)]);
+        assert_eq!(out.data()[1], vec![Some(28.021), Some(27.969)]);
+
+        // A named variable the doc lacks entirely means no level can
+        // satisfy the AND: the doc drops.
+        assert!(
+            transform_profile(&json!({"data": "temperature,doxy"}), argo4()).is_none(),
+            "core float lacks doxy — no level has both"
+        );
+    }
+
+    #[test]
+    fn profile_without_measurements_never_returned() {
+        // Empty data matrix, or all cells null: dropped under every
+        // query shape — slim listing, data=all, except-data-values.
+        let empty = make_argo("empty", vec![], &[]);
+        let allnull = make_argo(
+            "allnull",
+            vec![vec![None, None], vec![None, None]],
+            &["pressure", "temperature"],
+        );
+        for d in [empty, allnull] {
+            assert!(transform_profile(&json!({}), d.clone()).is_none(), "slim listing");
+            assert!(transform_profile(&json!({"data": "all"}), d.clone()).is_none());
+            assert!(transform_profile(
+                &json!({"data": "all,except-data-values"}),
+                d
+            )
+            .is_none());
+        }
+
+        // One finite cell anywhere rescues the doc (slim listing shape).
+        let one = make_argo(
+            "one",
+            vec![vec![None, Some(12.5)], vec![None, None]],
+            &["pressure", "temperature"],
+        );
+        assert!(transform_profile(&json!({}), one).is_some());
+    }
+
+    #[test]
+    fn profile_all_null_level_pruned() {
+        // 2.x behaviour: a level where every data=-named variable is
+        // null is not returned. argo4's temperature is null at row 1 —
+        // and its finite (implicit, unnamed) pressure there must NOT
+        // rescue the row.
         let mut out =
             transform_profile(&json!({"data": "temperature"}), argo4()).expect("doc survives");
-        assert_eq!(out.data()[2][1], None, "null cell passes through untouched");
+        assert_eq!(out.data()[0], vec![Some(11.9), Some(22.1)], "pressure in lockstep");
+        assert_eq!(out.data()[1], vec![Some(28.021), Some(27.969)]);
+    }
+
+    #[test]
+    fn profile_all_null_variable_drops_doc() {
+        // Every level pruned (temperature null throughout) -> no doc,
+        // even under except-data-values (an empty level window is never
+        // rescued).
+        let doc = make_argo(
+            "allnull",
+            vec![
+                vec![Some(10.0), Some(20.0)],
+                vec![Some(1.0), Some(1.0)],
+                vec![None, None],
+                vec![Some(1.0), Some(1.0)],
+            ],
+            &["pressure", "pressure_argoqc", "temperature", "temperature_argoqc"],
+        );
+        assert!(transform_profile(&json!({"data": "temperature"}), doc.clone()).is_none());
+        assert!(transform_profile(
+            &json!({"data": "temperature,except-data-values"}),
+            doc
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn profile_data_all_prunes_fully_null_levels() {
+        // data=all reads literally: a level survives if ANY variable is
+        // finite there; a fully-null level is pruned.
+        let doc = make_argo(
+            "rownull",
+            vec![
+                vec![Some(10.0), None, Some(30.0)],
+                vec![Some(1.0), None, Some(1.0)],
+                vec![Some(5.0), None, Some(7.0)],
+                vec![Some(1.0), None, Some(1.0)],
+            ],
+            &["pressure", "pressure_argoqc", "temperature", "temperature_argoqc"],
+        );
+        let mut out = transform_profile(&json!({"data": "all"}), doc).expect("doc survives");
+        assert_eq!(out.data()[0], vec![Some(10.0), Some(30.0)], "middle level pruned");
+        assert_eq!(out.data()[2], vec![Some(5.0), Some(7.0)]);
     }
 
     #[test]
@@ -1627,7 +1807,7 @@ mod tests {
         let mut out = transform_profile(&json!({"data": "~doxy"}), argo4())
             .expect("doxy-less doc survives an only-negation request");
         assert!(out.data().is_empty());
-        assert!(out.data_info().is_none());
+        assert!(out.data_info().is_some(), "data_info rides on slim listings");
         // And a doc that HAS doxy is dropped by the same request.
         let with_doxy = make_argo(
             "p3",

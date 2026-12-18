@@ -58,6 +58,20 @@ pub trait IsTimeseries {
     fn latitude(&self) -> f64;
     fn level(&self) -> f64;
     fn metadata(&self) -> Vec<String>;
+    /// The endpoint's `compression=minimal` record (2.x timeseries
+    /// shape by default). Each dataset family — and, by overriding,
+    /// each dataset — owns its own stub shape.
+    fn stub(&self) -> TimeseriesStub
+    where
+        Self: Sized,
+    {
+        TimeseriesStub {
+            _id: self._id(),
+            longitude: self.longitude(),
+            latitude: self.latitude(),
+            metadata: self.metadata(),
+        }
+    }
 }
 
 pub trait IsTimeseriesMeta {
@@ -552,12 +566,18 @@ impl IsTimeseriesMeta for CcmpWindMeta {
 
 // ///////////////////////////////////////////////////////////////////////////
 
+/// `compression=minimal` stub for the timeseries family, matching the
+/// 2.x timeseries endpoints byte for byte: `[_id, lon, lat, metadata]`.
+/// No timestamp (a timeseries doc spans the whole time axis) and no
+/// level (2.x's choice — stationarity wins). Each endpoint family owns
+/// its stub shape via the trait-level `stub()` hooks below; 2.x's
+/// /grids flavour (`[_id, lon, lat, timestamp, metadata]`) gets its own
+/// type if those datasets ever port.
 #[derive(Deserialize, Debug, Clone)]
 pub struct TimeseriesStub {
     pub _id: String,
     pub longitude: f64,
     pub latitude: f64,
-    pub level: f64,
     pub metadata: Vec<String>,
 }
 
@@ -566,11 +586,10 @@ impl Serialize for TimeseriesStub {
     where
         S: Serializer,
     {
-        let mut seq = serializer.serialize_seq(Some(5))?;
+        let mut seq = serializer.serialize_seq(Some(4))?;
         seq.serialize_element(&self._id)?;
         seq.serialize_element(&self.longitude)?;
         seq.serialize_element(&self.latitude)?;
-        seq.serialize_element(&self.level)?;
         seq.serialize_element(&self.metadata)?;
         seq.end()
     }
@@ -666,6 +685,19 @@ pub trait IsProfile {
     /// excluded by any time-constrained one).
     fn timestamp(&self) -> Option<BsonDateTime>;
     fn metadata(&self) -> Vec<String>;
+    /// Distinct source tags across the doc's `source` entries, flattened
+    /// in first-seen order — mirrors 2.x's `new Set(source.map(x =>
+    /// x.source).flat())` (JS Sets preserve insertion order). Empty for
+    /// a doc with no `source` field.
+    fn source_names(&self) -> Vec<String>;
+    /// The endpoint's `compression=minimal` record. Each dataset family
+    /// (and, by overriding, each dataset) owns its own stub shape.
+    fn stub(&self) -> ProfileStub
+    where
+        Self: Sized,
+    {
+        ProfileStub::from_profile(self)
+    }
 }
 
 /// One entry of an Argo doc's `source` array: which upstream pipelines
@@ -782,6 +814,18 @@ impl IsProfile for ArgoSchema {
     fn metadata(&self) -> Vec<String> {
         self.metadata.clone()
     }
+
+    fn source_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for entry in &self.source {
+            for tag in &entry.source {
+                if !out.contains(tag) {
+                    out.push(tag.clone());
+                }
+            }
+        }
+        out
+    }
 }
 
 /// One per-platform metadata doc from the `argoMeta` collection (`_id`
@@ -818,10 +862,11 @@ pub struct ArgoMeta {
     pub(crate) wmo_inst_type: Option<String>,
 }
 
-/// The profile flavour of `TimeseriesStub` (`compression=minimal`):
-/// `[_id, lon, lat, timestamp, metadata]` — timestamp (pre-rendered
-/// RFC-3339 string) sits in the slot `level` occupies for the grids,
-/// the same "scalar that pins the doc on the page axis" role.
+/// The profile flavour of `TimeseriesStub` (`compression=minimal`),
+/// matching the 2.x /argo stub: `[_id, lon, lat, timestamp, sources,
+/// metadata]` — timestamp pre-rendered RFC-3339, then the doc's
+/// distinct source tags (2.x's `Array.from(new Set(...))`), then the
+/// metadata pointer.
 #[derive(Deserialize, Debug, Clone)]
 pub struct ProfileStub {
     pub _id: String,
@@ -829,6 +874,7 @@ pub struct ProfileStub {
     pub latitude: f64,
     /// None (serialized null) for undated profiles.
     pub timestamp: Option<String>,
+    pub sources: Vec<String>,
     pub metadata: Vec<String>,
 }
 
@@ -843,6 +889,7 @@ impl ProfileStub {
             longitude: p.longitude(),
             latitude: p.latitude(),
             timestamp: p.timestamp().map(|d| super::helpers::bsondate2string(&d)),
+            sources: p.source_names(),
             metadata: p.metadata(),
         }
     }
@@ -853,11 +900,12 @@ impl Serialize for ProfileStub {
     where
         S: Serializer,
     {
-        let mut seq = serializer.serialize_seq(Some(5))?;
+        let mut seq = serializer.serialize_seq(Some(6))?;
         seq.serialize_element(&self._id)?;
         seq.serialize_element(&self.longitude)?;
         seq.serialize_element(&self.latitude)?;
         seq.serialize_element(&self.timestamp)?;
+        seq.serialize_element(&self.sources)?;
         seq.serialize_element(&self.metadata)?;
         seq.end()
     }
@@ -1016,8 +1064,8 @@ mod tests {
         let stub = ProfileStub::from_profile(&p);
         let v = serde_json::to_value(&stub).unwrap();
         let arr = v.as_array().unwrap();
-        assert_eq!(arr.len(), 5);
-        assert!(arr[3].is_null(), "undated stub carries null in the level/time slot");
+        assert_eq!(arr.len(), 6);
+        assert!(arr[3].is_null(), "undated stub carries null in the timestamp slot");
     }
 
     // ---- response serialization ---------------------------------------------
@@ -1078,17 +1126,41 @@ mod tests {
     // ---- ProfileStub --------------------------------------------------------
 
     #[test]
-    fn profile_stub_serializes_as_five_element_array() {
+    fn profile_stub_serializes_as_2x_argo_shape() {
+        // 2.x /argo stub: [_id, lon, lat, timestamp, sources, metadata].
         let p: ArgoSchema = from_document(example_argo_doc()).unwrap();
         let stub = ProfileStub::from_profile(&p);
         let v = serde_json::to_value(&stub).unwrap();
         let arr = v.as_array().expect("stub serializes as a JSON array");
-        assert_eq!(arr.len(), 5);
+        assert_eq!(arr.len(), 6);
         assert_eq!(arr[0], "13857_068");
         assert!((arr[1].as_f64().unwrap() - -26.257).abs() < 1e-9);
         assert!((arr[2].as_f64().unwrap() - 3.427).abs() < 1e-9);
-        assert_eq!(arr[3], "1999-08-05T19:03:42.002Z", "timestamp in the level slot");
-        assert_eq!(arr[4], serde_json::json!(["13857_m0"]));
+        assert_eq!(arr[3], "1999-08-05T19:03:42.002Z");
+        assert_eq!(arr[4], serde_json::json!(["argo_core"]), "distinct source tags");
+        assert_eq!(arr[5], serde_json::json!(["13857_m0"]));
+    }
+
+    #[test]
+    fn profile_stub_source_set_dedupes_in_first_seen_order() {
+        // Mirrors JS `new Set(source.map(x => x.source).flat())`:
+        // flattened, first occurrence wins, insertion order kept. A doc
+        // with no source field gets an empty array.
+        let mut doc = example_argo_doc();
+        doc.insert(
+            "source",
+            Bson::Array(vec![
+                Bson::Document(doc! {"source": ["argo_bgc", "argo_core"]}),
+                Bson::Document(doc! {"source": ["argo_core", "argo_deep"]}),
+            ]),
+        );
+        let p: ArgoSchema = from_document(doc).unwrap();
+        assert_eq!(p.source_names(), vec!["argo_bgc", "argo_core", "argo_deep"]);
+
+        let mut doc = example_argo_doc();
+        doc.remove("source");
+        let p: ArgoSchema = from_document(doc).unwrap();
+        assert!(p.source_names().is_empty());
     }
 
     // ---- ArgoMeta -----------------------------------------------------------

@@ -7,7 +7,6 @@ demo critical
 production critical
 rate limiting
 unit testing
-legacy search parameters: mostrecent
 
 nice to have someday
 transform logic as traits?
@@ -385,7 +384,7 @@ where
 
             // Serialize the peeked first doc.
             let first_bytes = if is_minimal {
-                let stub = transforms::timeseries_stub(&first_doc);
+                let stub = first_doc.stub();
                 serde_json::to_vec(&stub).expect("serializing one stub should not fail")
             } else {
                 serde_json::to_vec(&first_doc)
@@ -403,7 +402,7 @@ where
                             doc,
                         ) {
                             let bytes = if is_minimal {
-                                let stub = transforms::timeseries_stub(&t);
+                                let stub = t.stub();
                                 serde_json::to_vec(&stub)
                                     .expect("serializing one stub should not fail")
                             } else {
@@ -523,15 +522,6 @@ where
 
     let is_minimal = matches!(compression.as_deref(), Some("minimal"));
 
-    // `mostrecent=N`: serve the N most recent matching profiles —
-    // sort by timestamp descending, limit N. Bypasses tiling (the tile
-    // generator emits a single passthrough tile when it's set), so N is
-    // the response-size bound; validation caps it.
-    let mostrecent: Option<i64> = params
-        .get("mostrecent")
-        .and_then(|v| v.as_str())
-        .and_then(|s| s.parse().ok());
-
     // ---- probe-forward loop -------------------------------------------
     //
     // Same contract as the grids: serve at most one non-empty tile per
@@ -544,13 +534,7 @@ where
             config,
             &slab_starts,
         );
-        let options = match mostrecent {
-            Some(n) => FindOptions::builder()
-                .sort(mongodb::bson::doc! { "timestamp": -1 })
-                .limit(n)
-                .build(),
-            None => FindOptions::builder().build(),
-        };
+        let options = FindOptions::builder().build();
 
         let mut cursor = match generate_cursor::<S>(
             &source.client,
@@ -648,7 +632,7 @@ where
             yield Ok::<_, Infallible>(web::Bytes::from_static(b"{\"docs\":["));
 
             let first_bytes = if is_minimal {
-                let stub = schema::ProfileStub::from_profile(&first_doc);
+                let stub = first_doc.stub();
                 serde_json::to_vec(&stub).expect("serializing one stub should not fail")
             } else {
                 serde_json::to_vec(&first_doc)
@@ -663,7 +647,7 @@ where
                             transforms::transform_profile(&params_for_stream, doc)
                         {
                             let bytes = if is_minimal {
-                                let stub = schema::ProfileStub::from_profile(&t);
+                                let stub = t.stub();
                                 serde_json::to_vec(&stub)
                                     .expect("serializing one stub should not fail")
                             } else {

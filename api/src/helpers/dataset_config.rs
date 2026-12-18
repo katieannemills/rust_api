@@ -99,7 +99,6 @@ pub const GRID_QSP: &[&str] = &[
 /// Query-string parameters recognised by `/argo` — the grid set plus the
 /// profile family's own: `platform` (all profiles of one float, bypasses
 /// tiling), `source` (pipeline-tag filters, `~`-negatable), and
-/// `mostrecent` (N most recent matching profiles, bypasses tiling).
 pub const ARGO_QSP: &[&str] = &[
     "id",
     "box",
@@ -115,7 +114,6 @@ pub const ARGO_QSP: &[&str] = &[
     "tile_index",
     "platform",
     "source",
-    "mostrecent",
 ];
 
 /// The `source` tags `/argo` accepts (upstream pipeline provenance, the

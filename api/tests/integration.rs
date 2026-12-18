@@ -437,15 +437,15 @@ async fn compression_minimal_returns_stub_arrays_across_pages() {
     // The 4 seeded docs live in 4 distinct (spatial, level) tiles, so
     // pagination should yield exactly 4 stubs total.
     assert_eq!(docs.len(), 4, "expected one stub per seeded doc, got {:?}", docs);
-    // Stubs serialize as 5-element arrays: [_id, lon, lat, level, metadata].
+    // 2.x timeseries stubs: 4-element arrays [_id, lon, lat, metadata]
+    // — no level, no timestamp.
     for row in &docs {
         let arr = row.as_array().expect("each stub should be an array");
-        assert_eq!(arr.len(), 5);
+        assert_eq!(arr.len(), 4);
         assert!(arr[0].is_string()); // _id
         assert!(arr[1].is_number()); // longitude
         assert!(arr[2].is_number()); // latitude
-        assert!(arr[3].is_number()); // level
-        assert!(arr[4].is_array()); // metadata
+        assert!(arr[3].is_array()); // metadata
     }
 }
 
@@ -465,7 +465,7 @@ async fn compression_minimal_with_id_returns_single_page_stub() {
     let docs = body["docs"].as_array().unwrap();
     assert_eq!(docs.len(), 1);
     let stub = docs[0].as_array().expect("minimal response is a stub array");
-    assert_eq!(stub.len(), 5);
+    assert_eq!(stub.len(), 4);
     assert_eq!(stub[0].as_str().unwrap(), "bsose_doc_001");
     assert!(body["next_url"].is_null(), "id lookups don't paginate further");
 }
@@ -494,7 +494,7 @@ async fn batchmeta_takes_precedence_over_minimal() {
     // The handler dispatches into the batchmeta branch before the
     // streaming branch consults compression=minimal. With both set,
     // batchmeta wins and the returned docs are metadata objects, not
-    // 5-element stubs.
+    // stub arrays.
     let body = get_envelope(
         "/timeseries/bsose",
         &[
@@ -519,32 +519,27 @@ async fn batchmeta_takes_precedence_over_minimal() {
 }
 
 #[tokio::test]
-async fn batchmeta_returns_metadata_documents_across_pages() {
-    // batchmeta aggregates per-page: each non-empty (spatial, level) tile
-    // returns the metadata docs referenced by that tile's bsose docs.
-    // Our 4 seeded docs each live in their own tile and all reference the
-    // same metadata id, so we get 4 page-level metadata responses each
-    // containing that one metadata doc — 4 returned docs, 1 unique id.
-    let docs = get_paged(
+async fn batchmeta_returns_one_deduplicated_page() {
+    // batchmeta bypasses tiling (2.x set semantics): the whole query is
+    // one passthrough tile, so the dedupe set is global. Our 4 seeded
+    // docs live in 4 distinct tiles but share one metadata id — the
+    // response is that one meta doc, once, on a single page.
+    let body = get_envelope(
         "/timeseries/bsose",
         &[("batchmeta", "true"), ("data", "all")],
     )
     .await;
+    let docs = body["docs"].as_array().unwrap();
     assert_eq!(
         docs.len(),
-        4,
-        "expected one batchmeta response per non-empty tile, got {:?}",
+        1,
+        "expected one de-duplicated metadata doc, got {:?}",
         docs
     );
-
-    let mut unique_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for d in &docs {
-        unique_ids.insert(d["_id"].as_str().unwrap().to_string());
-    }
-    assert_eq!(unique_ids.len(), 1, "all seeded docs share one metadata id");
-    assert!(unique_ids.contains("bsose-profile-meta-2020"));
+    assert_eq!(docs[0]["_id"], "bsose-profile-meta-2020");
+    assert!(body["next_url"].is_null(), "batchmeta is single-page");
     // Every returned doc should be a metadata document, not a bsose doc.
-    for d in &docs {
+    for d in docs {
         assert_eq!(d["data_type"], "BSOSE-profile");
     }
 }
@@ -796,28 +791,35 @@ async fn argo_id_lookup_returns_slim_doc_with_ms_timestamp() {
     // millis, straight off a real BSON DateTime in Mongo.
     assert_eq!(doc["timestamp"], "1999-08-05T19:03:42.002Z");
     assert_eq!(doc["metadata"], serde_json::json!(["13857_m0"]));
-    // Slim listing: no data= means no data and no data_info keys at all.
+    // Slim listing: no data= means no data values, but data_info rides
+    // along unfiltered (2.x behaviour) — it advertises what this
+    // profile carries.
     assert!(!doc.contains_key("data"));
-    assert!(!doc.contains_key("data_info"));
+    assert_eq!(
+        doc["data_info"][0],
+        serde_json::json!(["pressure", "pressure_argoqc", "temperature", "temperature_argoqc"])
+    );
     // id lookup is single-page.
     assert!(body["next_url"].is_null());
 }
 
 #[tokio::test]
-async fn argo_data_selection_brings_pressure_and_companions() {
+async fn argo_data_selection_brings_pressure_but_no_qc() {
     let body = get_envelope("/argo", &[("id", "13857_068"), ("data", "temperature")]).await;
     let docs = body["docs"].as_array().unwrap();
     assert_eq!(docs.len(), 1);
-    // Pressure (+ QC) pinned first, then the requested variable (+ QC).
+    // Pressure rides along; QC companions do NOT unless named (2.x).
     assert_eq!(
         docs[0]["data_info"][0],
-        serde_json::json!(["pressure", "pressure_argoqc", "temperature", "temperature_argoqc"])
+        serde_json::json!(["pressure", "temperature"])
     );
     let data = docs[0]["data"].as_array().unwrap();
-    assert_eq!(data.len(), 4);
-    // The null temperature cell survives as JSON null.
-    assert!(data[2][1].is_null());
-    assert_eq!(data[2][0], 28.021);
+    assert_eq!(data.len(), 2);
+    // 2.x level pruning: the middle level (null temperature) is gone —
+    // its finite pressure doesn't rescue it, since pressure wasn't
+    // named. Remaining columns slice in lockstep.
+    assert_eq!(data[0], serde_json::json!([11.9, 22.1]));
+    assert_eq!(data[1], serde_json::json!([28.021, 27.969]));
 }
 
 #[tokio::test]
@@ -895,12 +897,13 @@ async fn argo_negation_filters_profiles_by_presence() {
     .await;
     assert!(docs.is_empty(), "~doxy must drop the BGC float, got {:?}", docs);
 
-    // …while a positive doxy request returns it, companions and all.
+    // …while a positive doxy request returns it (pressure riding along,
+    // no unrequested QC columns).
     let docs = get_paged("/argo", &[("box", PACIFIC_BOX), ("data", "doxy")]).await;
     assert_eq!(sorted_ids(&docs), vec!["4902911_142"]);
     assert_eq!(
         docs[0]["data_info"][0],
-        serde_json::json!(["pressure", "pressure_argoqc", "doxy", "doxy_argoqc"])
+        serde_json::json!(["pressure", "doxy"])
     );
 }
 
@@ -913,23 +916,25 @@ async fn argo_compression_minimal_returns_profile_stubs() {
     .await;
     let docs = body["docs"].as_array().unwrap();
     assert_eq!(docs.len(), 1);
-    let stub = docs[0].as_array().expect("minimal stub is a 5-element array");
-    assert_eq!(stub.len(), 5);
+    let stub = docs[0].as_array().expect("minimal stub is a 6-element array");
+    assert_eq!(stub.len(), 6);
     assert_eq!(stub[0], "13857_068");
-    assert_eq!(stub[3], "1999-08-05T19:03:42.002Z", "timestamp in the level slot");
-    assert_eq!(stub[4], serde_json::json!(["13857_m0"]));
+    assert_eq!(stub[3], "1999-08-05T19:03:42.002Z");
+    assert_eq!(stub[4], serde_json::json!(["argo_core"]), "distinct source tags");
+    assert_eq!(stub[5], serde_json::json!(["13857_m0"]));
 }
 
 #[tokio::test]
-async fn argo_batchmeta_returns_platform_docs_across_pages() {
-    // Three pages (slab 0, slab 15, undated) referencing two distinct
-    // platforms — 13857_m0 arrives twice (slab-0 page and the undated
-    // page both reference it); per the pagination contract clients
-    // union across pages, so the test dedupes.
-    let docs = get_paged("/argo", &[("box", ATLANTIC_BOX), ("batchmeta", "true")]).await;
-    let mut ids = sorted_ids(&docs);
-    ids.dedup();
-    assert_eq!(ids, vec!["13857_m0", "2901500_m0"]);
+async fn argo_batchmeta_returns_one_deduplicated_page() {
+    // batchmeta bypasses tiling (2.x set semantics): the atlantic box
+    // holds profiles across slab 0, slab 15 and the undated page, with
+    // 13857_m0 referenced from two of them — but the response is one
+    // page with each meta doc exactly once. (Pre-change this took three
+    // pages and served 13857_m0 twice.)
+    let body = get_envelope("/argo", &[("box", ATLANTIC_BOX), ("batchmeta", "true")]).await;
+    let docs = body["docs"].as_array().unwrap();
+    assert_eq!(sorted_ids(docs), vec!["13857_m0", "2901500_m0"], "no duplicates");
+    assert!(body["next_url"].is_null(), "batchmeta is single-page");
     assert_eq!(docs.iter().find(|d| d["_id"] == "13857_m0").unwrap()["platform"], "13857");
 }
 
@@ -991,7 +996,9 @@ async fn argo_qc_filter_suppresses_failing_levels() {
     .await;
     let docs = body["docs"].as_array().unwrap();
     assert_eq!(docs.len(), 1);
-    assert_eq!(docs[0]["data"][0].as_array().unwrap().len(), 3);
+    // QC 2 passes every row; the all-null prune composes and takes the
+    // null-temperature level, leaving two.
+    assert_eq!(docs[0]["data"][0].as_array().unwrap().len(), 2);
 
     let body = get_envelope(
         "/argo",
@@ -1010,7 +1017,9 @@ async fn argo_qc_filter_suppresses_failing_levels() {
     let docs = body["docs"].as_array().unwrap();
     assert_eq!(docs.len(), 1);
     assert_eq!(docs[0]["data"][0], serde_json::json!([6.0]), "pressure of the sole passing level");
-    assert_eq!(docs[0]["data"][2], serde_json::json!([220.5]));
+    // Columns are [pressure, doxy] — QC steers the row pass without
+    // being projected.
+    assert_eq!(docs[0]["data"][1], serde_json::json!([220.5]));
 }
 
 #[tokio::test]
@@ -1064,34 +1073,6 @@ async fn argo_source_filters_require_and_exclude_tags() {
 }
 
 #[tokio::test]
-async fn argo_mostrecent_returns_newest_n_sorted_descending() {
-    let body = get_envelope("/argo", &[("mostrecent", "2")]).await;
-    let docs = body["docs"].as_array().unwrap();
-    let ids: Vec<&str> = docs.iter().map(|d| d["_id"].as_str().unwrap()).collect();
-    assert_eq!(
-        ids,
-        vec!["4902911_142", "2901500_001"],
-        "newest first: 2015-06 then 2015-03; the undated 13857_999 is \
-         unrankable and excluded by the $type guard"
-    );
-    assert!(body["next_url"].is_null(), "mostrecent mode is single-page");
-
-    // Composes with filters: most recent core-only profile.
-    let body = get_envelope(
-        "/argo",
-        &[("mostrecent", "1"), ("source", "~argo_bgc")],
-    )
-    .await;
-    let docs = body["docs"].as_array().unwrap();
-    assert_eq!(docs.len(), 1);
-    assert_eq!(docs[0]["_id"], "2901500_001");
-
-    // Over the cap is a 400.
-    let resp = get("/argo", &[("mostrecent", "1001")]).await;
-    assert_eq!(resp.status(), 400);
-}
-
-#[tokio::test]
 async fn argo_undated_profile_served_by_id_with_null_timestamp() {
     // Pre-plan this was a 500 (required BsonDateTime failed
     // deserialization); now the doc serves with a literal null.
@@ -1101,7 +1082,7 @@ async fn argo_undated_profile_served_by_id_with_null_timestamp() {
     assert!(docs[0]["timestamp"].is_null());
     assert_eq!(
         docs[0]["data_info"][0],
-        serde_json::json!(["pressure", "pressure_argoqc", "temperature", "temperature_argoqc"])
+        serde_json::json!(["pressure", "temperature"])
     );
 
     // Minimal stub: null in the timestamp slot.
@@ -1110,7 +1091,13 @@ async fn argo_undated_profile_served_by_id_with_null_timestamp() {
         &[("id", "13857_999"), ("compression", "minimal")],
     )
     .await;
-    let stub = body["docs"][0].as_array().expect("stub is a 5-array");
+    let stub = body["docs"][0].as_array().expect("stub is a 6-array");
     assert_eq!(stub[0], "13857_999");
     assert!(stub[3].is_null());
+    assert_eq!(
+        stub[4],
+        serde_json::json!([]),
+        "no source field -> empty source set"
+    );
+    assert_eq!(stub[5], serde_json::json!(["13857_m0"]));
 }

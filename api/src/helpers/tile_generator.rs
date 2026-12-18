@@ -150,18 +150,24 @@ pub fn generate_tiles_with_slabs(
     // id wins over everything else: it's a primary-key lookup, no tiling
     // adds value. One TileSpec with no extra constraints.
     //
-    // `platform` and `mostrecent` (profile-family qsps; the grids'
-    // validation rejects them before tiling) also bypass tiling, for
-    // different reasons: a platform is one float's profiles — naturally
-    // bounded (a float reports a few hundred cycles over its life), and
-    // splitting its drift track across spatial tiles would shred a
-    // "give me this float" request into dozens of pages. `mostrecent` is
-    // a global "N most recent matching" — the handler applies
-    // sort + limit(N), which both bounds the response and is semantically
-    // untileable (the N most recent docs don't respect tile boundaries).
+    // `platform` (a profile-family qsp; the grids' validation rejects
+    // it before tiling) also bypasses tiling: a platform is one float's
+    // profiles — naturally bounded (a float reports a few hundred
+    // cycles over its life), and splitting its drift track across
+    // spatial tiles would shred a "give me this float" request into
+    // dozens of pages.
+    //
+    // `batchmeta` bypasses tiling too (2.x parity): metadata is
+    // many-to-one against data docs, so per-page batchmeta responses
+    // repeat a meta doc whenever its platform spans pages — the only
+    // place the tile contract could emit duplicates. One passthrough
+    // tile makes the handler's per-request dedupe set global: a single
+    // de-duplicated page, the 2.x set semantics. The response is
+    // bounded by the number of DISTINCT metadata docs matching, which
+    // is how 2.x always served it.
     if params.get("id").is_some()
         || params.get("platform").is_some()
-        || params.get("mostrecent").is_some()
+        || params.get("batchmeta").is_some()
     {
         return vec![TileSpec {
             tile_bbox: None,
@@ -1452,8 +1458,15 @@ mod tests {
     }
 
     #[test]
-    fn platform_and_mostrecent_bypass_tiling() {
-        for params in [json!({"platform": "13857"}), json!({"mostrecent": "50"})] {
+    fn batchmeta_bypasses_tiling() {
+        // One passthrough tile -> the handler's dedupe set is global and
+        // batchmeta is a single de-duplicated page (2.x set semantics),
+        // whatever else rides the query.
+        for params in [
+            json!({"batchmeta": "true"}),
+            json!({"batchmeta": "true", "box": "[[0,0],[10,10]]"}),
+            json!({"batchmeta": "true", "startDate": "1999-01-01T00:00:00Z"}),
+        ] {
             let tiles = generate_tiles_with_slabs(&params, &SLAB_TEST_CONFIG, &three_slabs());
             assert_eq!(
                 tiles,
@@ -1465,6 +1478,21 @@ mod tests {
                 params
             );
         }
+    }
+
+    #[test]
+    fn platform_bypasses_tiling() {
+        let params = json!({"platform": "13857"});
+        let tiles = generate_tiles_with_slabs(&params, &SLAB_TEST_CONFIG, &three_slabs());
+        assert_eq!(
+            tiles,
+            vec![TileSpec {
+                tile_bbox: None,
+                page_index: None
+            }],
+            "{:?} should produce a single passthrough tile",
+            params
+        );
         // Even combined with geo params — the bounded mode wins.
         let tiles = generate_tiles_with_slabs(
             &json!({"platform": "13857", "box": "[[0,0],[10,10]]"}),

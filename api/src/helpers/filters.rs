@@ -119,8 +119,7 @@ pub fn filter_profile(params: serde_json::Value) -> mongodb::bson::Document {
             filter.insert("source.source", clause);
         }
     }
-    let mostrecent = params.get("mostrecent").is_some();
-    if start_date.is_some() || end_date.is_some() || mostrecent {
+    if start_date.is_some() || end_date.is_some() {
         let mut ts_clause = mongodb::bson::Document::new();
         if let Some(sd) = start_date {
             ts_clause.insert("$gte", sd);
@@ -129,14 +128,6 @@ pub fn filter_profile(params: serde_json::Value) -> mongodb::bson::Document {
             // Exclusive upper bound — the window is [startDate, endDate),
             // matching slab brackets and the grids' slice semantics.
             ts_clause.insert("$lt", ed);
-        }
-        if mostrecent {
-            // "The N most recent" is a time ranking an undated profile
-            // can't enter — exclude them semantically rather than relying
-            // on nulls sorting last under the descending sort. (Date
-            // predicates above already exclude them via type-bracketing;
-            // $type makes the dateless-mostrecent case explicit too.)
-            ts_clause.insert("$type", "date");
         }
         filter.insert("timestamp", ts_clause);
     }
@@ -450,25 +441,6 @@ mod tests {
         let clause = f.get_document("source.source").unwrap();
         assert!(clause.get_array("$all").is_err());
         assert_eq!(clause.get_array("$nin").unwrap().len(), 1);
-    }
-
-    #[test]
-    fn profile_mostrecent_excludes_undated_docs() {
-        // mostrecent alone: the filter gains a timestamp $type guard so
-        // undated (null-timestamp) profiles can't enter the ranking.
-        let f = filter_profile(json!({"mostrecent": "10"}));
-        let ts = f.get_document("timestamp").unwrap();
-        assert_eq!(ts.get_str("$type").unwrap(), "date");
-
-        // Combined with a window: both the range and the guard ride in
-        // one clause.
-        let f = filter_profile(json!({
-            "mostrecent": "10",
-            "startDate": "2020-01-01T00:00:00Z",
-        }));
-        let ts = f.get_document("timestamp").unwrap();
-        assert!(ts.get("$gte").is_some());
-        assert_eq!(ts.get_str("$type").unwrap(), "date");
     }
 
     #[test]
